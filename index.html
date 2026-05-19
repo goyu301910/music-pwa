@@ -123,6 +123,24 @@
     #ctx-menu .danger { color: var(--danger); }
     ::-webkit-scrollbar { width: 3px; }
     ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+    /* Tabs */
+    .tab-bar { display: flex; padding: 0 16px 8px; gap: 8px; flex-shrink: 0; }
+    .tab-btn { flex: 1; padding: 8px; background: var(--card); border: none; border-radius: 10px; color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; transition: all .15s; }
+    .tab-btn.active { background: var(--accent); color: #fff; }
+
+    /* Playlist view */
+    #playlist-view { flex: 1; overflow-y: auto; padding: 0 8px 8px; display: none; -webkit-overflow-scrolling: touch; }
+    .pl-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 14px; cursor: pointer; background: var(--card); margin-bottom: 6px; }
+    .pl-row:active { opacity: .7; }
+    .pl-icon { width: 46px; height: 46px; border-radius: 10px; background: linear-gradient(135deg, #f59e0b, #e879f9); display: flex; align-items: center; justify-content: center; font-size: 20px; flex-shrink: 0; }
+    .pl-info { flex: 1; min-width: 0; }
+    .pl-name { font-size: 14px; font-weight: 600; }
+    .pl-count { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .pl-del { background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 6px; }
+    .new-pl-btn { width: 100%; padding: 12px; background: none; border: 1px dashed var(--border); border-radius: 14px; color: var(--muted); font-size: 14px; cursor: pointer; margin-bottom: 8px; }
+    .new-pl-btn:active { opacity: .6; }
+    .pl-back { background: none; border: none; color: var(--accent2); font-size: 14px; cursor: pointer; padding: 4px 0 8px 4px; display: flex; align-items: center; gap: 6px; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -138,6 +156,11 @@
     </div>
   </header>
 
+  <div class="tab-bar">
+    <button class="tab-btn active" id="tab-library" onclick="switchTab('library')">ライブラリ</button>
+    <button class="tab-btn" id="tab-playlist" onclick="switchTab('playlist')">プレイリスト</button>
+  </div>
+
   <div id="storage-row">
     <span class="st-label" id="st-label">—</span>
     <div id="st-bar"><div id="st-fill"></div></div>
@@ -149,6 +172,8 @@
       <p>「追加」ボタンで<br>音楽ファイルを読み込んでください</p>
     </div>
   </div>
+
+  <div id="playlist-view"></div>
 
   <div id="mini-player" class="hidden">
     <div class="mini-art" id="mini-art">♫</div>
@@ -216,6 +241,7 @@
   <div id="ctx-menu">
     <button id="ctx-edit">✏️ 編集</button>
     <button id="ctx-export">📥 エクスポート</button>
+    <button id="ctx-add-pl">＋ プレイリストに追加</button>
     <button id="ctx-delete" class="danger">🗑 削除</button>
   </div>
 </div>
@@ -229,12 +255,12 @@ const DB_NAME = 'MusicDB_v2';
 
 function openDB() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open(DB_NAME, 1);
+    const r = indexedDB.open(DB_NAME, 2);
     r.onupgradeneeded = e => {
       const db = e.target.result;
-      ['tracks','blobs','covers'].forEach(s => {
+      ['tracks','blobs','covers','playlists'].forEach(s => {
         if (!db.objectStoreNames.contains(s))
-          db.createObjectStore(s, { keyPath: 'id', autoIncrement: s === 'tracks' });
+          db.createObjectStore(s, { keyPath: 'id', autoIncrement: true });
       });
     };
     r.onsuccess = e => res(e.target.result);
@@ -440,6 +466,11 @@ async function getAudioURL(id, type) {
   return blobURLs.get(id);
 }
 
+async function getTrackURL(t) {
+  const blobId = t.blobKey != null ? t.blobKey : t.id;
+  return getAudioURL(blobId, t.type);
+}
+
 // ===================== PLAYBACK =====================
 async function play(idx) {
   if (idx < 0 || idx >= tracks.length) return;
@@ -449,10 +480,13 @@ async function play(idx) {
     if (queuePos < 0) { buildShuffleQueue(idx); queuePos = 0; }
   }
   const t = tracks[idx];
-  const url = await getAudioURL(t.id, t.type);
+  const url = await getTrackURL(t);
   if (!url) return;
   audio.src = url;
   audio.playbackRate = SPEEDS[speedIdx];
+  if (t.startTime != null) {
+    audio.addEventListener('canplay', () => { audio.currentTime = t.startTime; }, { once: true });
+  }
   audio.play();
   ls('mp_last_id', t.id);
   ls('mp_last_pos', 0);
@@ -520,11 +554,15 @@ audio.addEventListener('ended', () => {
 });
 audio.addEventListener('timeupdate', () => {
   if (!audio.duration || !isFinite(audio.duration)) return;
-  const pct = (audio.currentTime / audio.duration) * 100;
-  document.getElementById('seek-bar').value = pct;
-  document.getElementById('cur-time').textContent = fmt(audio.currentTime);
-  document.getElementById('dur-time').textContent = fmt(audio.duration);
-  const rem = audio.duration - audio.currentTime;
+  const t = playIdx >= 0 ? tracks[playIdx] : null;
+  if (t?.endTime != null && audio.currentTime >= t.endTime) { playNext(); return; }
+  const start = t?.startTime ?? 0;
+  const end = t?.endTime ?? audio.duration;
+  const pct = ((audio.currentTime - start) / (end - start)) * 100;
+  document.getElementById('seek-bar').value = Math.min(100, Math.max(0, pct));
+  document.getElementById('cur-time').textContent = fmt(audio.currentTime - start);
+  document.getElementById('dur-time').textContent = fmt(end - start);
+  const rem = end - audio.currentTime;
   document.getElementById('rem-time').textContent = rem > 0 ? `残り ${fmt(rem)}` : '';
   ls('mp_last_pos', Math.floor(audio.currentTime));
   if ('mediaSession' in navigator && audio.duration) {
@@ -532,8 +570,11 @@ audio.addEventListener('timeupdate', () => {
   }
 });
 document.getElementById('seek-bar').addEventListener('input', e => {
-  if (audio.duration && isFinite(audio.duration))
-    audio.currentTime = (e.target.value / 100) * audio.duration;
+  if (!audio.duration || !isFinite(audio.duration)) return;
+  const t = playIdx >= 0 ? tracks[playIdx] : null;
+  const start = t?.startTime ?? 0;
+  const end = t?.endTime ?? audio.duration;
+  audio.currentTime = start + (e.target.value / 100) * (end - start);
 });
 
 // ===================== PLAYER UI =====================
@@ -598,7 +639,8 @@ function renderLibrary() {
     // Info
     const info = document.createElement('div');
     info.className = 'info';
-    info.innerHTML = `<div class="song-title">${t.name}</div><div class="song-meta">${t.artist ? t.artist + ' · ' : ''}${fmtSize(t.size)} · ${ext(t.type)}</div>`;
+    const chapterInfo = t.startTime != null ? `${fmt(t.startTime)}〜${fmt(t.endTime)} · ` : '';
+    info.innerHTML = `<div class="song-title">${t.name}</div><div class="song-meta">${chapterInfo}${t.artist ? t.artist + ' · ' : ''}${fmtSize(t.size)} · ${ext(t.type)}</div>`;
     info.addEventListener('click', () => play(idx));
 
     el.append(dh, thumb, info);
@@ -813,6 +855,141 @@ async function updateStorage() {
   document.getElementById('st-label').textContent = `${fmtSize(usage)} / ${fmtSize(quota)}`;
   document.getElementById('st-fill').style.width = pct + '%';
 }
+
+// ===================== PLAYLISTS =====================
+async function dbGetPlaylists() {
+  const db = await openDB();
+  return new Promise((res, rej) => {
+    const r = db.transaction('playlists','readonly').objectStore('playlists').getAll();
+    r.onsuccess = e => res(e.target.result || []);
+    r.onerror = () => res([]);
+  });
+}
+async function dbSavePlaylist(pl) {
+  const db = await openDB();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('playlists','readwrite');
+    const req = pl.id ? tx.objectStore('playlists').put(pl) : tx.objectStore('playlists').add(pl);
+    tx.oncomplete = () => res(req.result || pl.id);
+    tx.onerror = e => rej(e.target.error);
+  });
+}
+async function dbDeletePlaylist(id) {
+  const db = await openDB();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('playlists','readwrite');
+    tx.objectStore('playlists').delete(id);
+    tx.oncomplete = res; tx.onerror = e => rej(e.target.error);
+  });
+}
+
+let currentTab = 'library';
+let viewingPlaylistId = null;
+
+function switchTab(tab) {
+  currentTab = tab;
+  document.getElementById('tab-library').classList.toggle('active', tab === 'library');
+  document.getElementById('tab-playlist').classList.toggle('active', tab === 'playlist');
+  document.getElementById('library').style.display = tab === 'library' ? '' : 'none';
+  document.getElementById('storage-row').style.display = tab === 'library' ? '' : 'none';
+  document.getElementById('playlist-view').style.display = tab === 'playlist' ? '' : 'none';
+  if (tab === 'playlist') { viewingPlaylistId = null; renderPlaylists(); }
+}
+
+async function renderPlaylists() {
+  const view = document.getElementById('playlist-view');
+  view.innerHTML = '';
+  if (viewingPlaylistId != null) {
+    await renderPlaylistTracks(viewingPlaylistId); return;
+  }
+  const pls = await dbGetPlaylists();
+  const newBtn = document.createElement('button');
+  newBtn.className = 'new-pl-btn';
+  newBtn.textContent = '＋ 新しいプレイリスト';
+  newBtn.addEventListener('click', async () => {
+    const name = prompt('プレイリスト名:');
+    if (!name?.trim()) return;
+    await dbSavePlaylist({ name: name.trim(), trackIds: [] });
+    renderPlaylists();
+  });
+  view.appendChild(newBtn);
+  if (!pls.length) {
+    const em = document.createElement('div');
+    em.className = 'empty'; em.style.height = 'auto'; em.style.paddingTop = '40px';
+    em.innerHTML = '<div class="empty-icon">🎵</div><p style="margin-top:12px;font-size:14px;color:var(--muted)">プレイリストがありません</p>';
+    view.appendChild(em); return;
+  }
+  pls.forEach(pl => {
+    const row = document.createElement('div');
+    row.className = 'pl-row';
+    row.innerHTML = `<div class="pl-icon">🎵</div><div class="pl-info"><div class="pl-name">${pl.name}</div><div class="pl-count">${pl.trackIds.length}曲</div></div><button class="pl-del">🗑</button>`;
+    row.querySelector('.pl-info').addEventListener('click', () => { viewingPlaylistId = pl.id; renderPlaylists(); });
+    row.querySelector('.pl-icon').addEventListener('click', () => { viewingPlaylistId = pl.id; renderPlaylists(); });
+    row.querySelector('.pl-del').addEventListener('click', async e => {
+      e.stopPropagation();
+      if (confirm(`「${pl.name}」を削除しますか？`)) { await dbDeletePlaylist(pl.id); renderPlaylists(); }
+    });
+    view.appendChild(row);
+  });
+}
+
+async function renderPlaylistTracks(plId) {
+  const view = document.getElementById('playlist-view');
+  const pls = await dbGetPlaylists();
+  const pl = pls.find(p => p.id === plId);
+  if (!pl) return;
+  const back = document.createElement('button');
+  back.className = 'pl-back';
+  back.innerHTML = '← ' + pl.name;
+  back.addEventListener('click', () => { viewingPlaylistId = null; renderPlaylists(); });
+  view.appendChild(back);
+  const plTracks = pl.trackIds.map(id => tracks.find(t => t.id === id)).filter(Boolean);
+  if (!plTracks.length) {
+    const em = document.createElement('p');
+    em.style.cssText = 'padding:24px;text-align:center;color:var(--muted);font-size:14px;';
+    em.textContent = '曲がありません。ライブラリから長押しで追加できます。';
+    view.appendChild(em); return;
+  }
+  plTracks.forEach(t => {
+    const idx = tracks.indexOf(t);
+    const el = document.createElement('div');
+    el.className = 'song-item' + (idx === playIdx ? ' active' : '');
+    const thumb = document.createElement('div');
+    thumb.className = 'thumb';
+    if (coverURLs.has(t.id)) { const img = document.createElement('img'); img.src = coverURLs.get(t.id); thumb.appendChild(img); }
+    else thumb.textContent = '♫';
+    const info = document.createElement('div');
+    info.className = 'info';
+    info.innerHTML = `<div class="song-title">${t.name}</div><div class="song-meta">${t.artist || ''}</div>`;
+    el.append(thumb, info);
+    el.addEventListener('click', () => play(idx));
+    view.appendChild(el);
+  });
+}
+
+// Context menu: add to playlist
+document.getElementById('ctx-add-pl').addEventListener('click', async () => {
+  document.getElementById('ctx-overlay').classList.add('hidden');
+  const pls = await dbGetPlaylists();
+  if (!pls.length) {
+    const name = prompt('プレイリスト名:');
+    if (!name?.trim()) return;
+    await dbSavePlaylist({ name: name.trim(), trackIds: [ctxId] });
+  } else {
+    const names = pls.map((p, i) => `${i+1}. ${p.name}`).join('\n');
+    const choice = prompt(`追加先を番号で選択:\n${names}\n\n0: 新規作成`);
+    if (choice == null) return;
+    const n = parseInt(choice);
+    if (n === 0) {
+      const name = prompt('プレイリスト名:');
+      if (!name?.trim()) return;
+      await dbSavePlaylist({ name: name.trim(), trackIds: [ctxId] });
+    } else if (n >= 1 && n <= pls.length) {
+      const pl = pls[n-1];
+      if (!pl.trackIds.includes(ctxId)) { pl.trackIds.push(ctxId); await dbSavePlaylist(pl); }
+    }
+  }
+});
 
 // ===================== SERVICE WORKER =====================
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
